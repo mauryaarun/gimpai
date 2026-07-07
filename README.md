@@ -1,2 +1,2 @@
 # gimpai
-gimpai plugin for generating images using comfyui server inside the Gimp 3.x application.
+gimpai plugin for generating images inside the Gimp 3.x application using comfyui server as backend,
