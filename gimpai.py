@@ -6,10 +6,13 @@
 #   1. Optional second CLIP model for dual-CLIP architectures (Flux, SD3)
 #   2. CLIP type selector (sdxl, flux, sd3, sd1x, etc.)
 #   3. Simplified 3-tab GUI (Generate, Models, Server)
+#   4. Robust multi-method PNG export (file_save → PDB → raw pixels → GEGL)
 #
 import sys
 import os
 import json
+import struct
+import zlib
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -49,12 +52,19 @@ def _get_active_image_and_drawable():
     """Fetch the currently active image + drawable in GIMP 3.2."""
     image = None
     drawable = None
-    try:
-        images = Gimp.image_list()
-        if images:
-            image = images[0]
-    except Exception as e:
-        logging.debug(f"Gimp.image_list() failed: {e}")
+    # GIMP 3.2 removed Gimp.image_list(); try multiple approaches
+    for getter in (
+        lambda: Gimp.image_list(),
+        lambda: [Gimp.context_get_image()] if Gimp.context_get_image() else [],
+        lambda: [],
+    ):
+        try:
+            images = getter()
+            if images:
+                image = images[0]
+                break
+        except Exception:
+            continue
     if image is None:
         return None, None
     for attr in ("get_selected_layers", "get_layers"):
@@ -65,14 +75,40 @@ def _get_active_image_and_drawable():
                 if res and len(res) > 0:
                     drawable = res[0]
                     break
-            except Exception as e:
-                logging.debug(f"{attr} failed: {e}")
+            except Exception:
+                continue
     if drawable is None:
         try:
             drawable = image.get_active_layer()
-        except Exception as e:
-            logging.debug(f"get_active_layer failed: {e}")
+        except Exception:
+            pass
     return image, drawable
+
+
+# ---------------------------------------------------------------------------
+# Minimal PNG writer (no external dependencies)
+# ---------------------------------------------------------------------------
+def _write_raw_png(out_path, width, height, rgba_bytes, bit_depth=8):
+    """Write RGBA pixel data as a PNG file using only stdlib."""
+    row_stride = width * 4
+    # Prepend filter byte (0 = None) to each row
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        raw.extend(rgba_bytes[y * row_stride:(y + 1) * row_stride])
+    compressed = zlib.compress(bytes(raw), 9)
+
+    def chunk(ctype, data):
+        c = ctype + data
+        crc = struct.pack('>I', zlib.crc32(c) & 0xFFFFFFFF)
+        return struct.pack('>I', len(data)) + c + crc
+
+    png = b'\x89PNG\r\n\x1a\n'
+    png += chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, bit_depth, 6, 0, 0, 0))
+    png += chunk(b'IDAT', compressed)
+    png += chunk(b'IEND', b'')
+    with open(out_path, 'wb') as f:
+        f.write(png)
 
 
 class GimpAiDockablePlugin(Gimp.PlugIn):
@@ -307,7 +343,10 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
         self.clip_combo = Gtk.ComboBoxText()
         self.clip_combo.set_tooltip_text(
             "CLIP text encoder. For checkpoint models this is optional "
-            "(overrides built-in CLIP). For diffusion models (Flux, SD3) it is required."
+            "(overrides built-in CLIP). For diffusion models (Flux, SD3) it is required.\n\n"
+            "⚠ You MUST select a real CLIP model file (e.g. clip_l.safetensors, "
+            "t5xxl_fp16.safetensors). Language models like Qwen, LLaMA, etc. are NOT CLIP "
+            "models and will cause shape-mismatch errors."
         )
         grid2.attach(self.clip_combo, 1, 4, 1, 1)
 
@@ -353,9 +392,24 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
         self.clip_type_combo.set_active_id("sdxl")
         self.clip_type_combo.set_tooltip_text(
             "Must match the CLIP model architecture.\n"
-            "Flux → 'flux', SDXL → 'sdxl', SD3 → 'sd3', SD 1.5 → 'sd1x'"
+            "Flux → 'flux', SDXL → 'sdxl', SD3 → 'sd3', SD 1.5 → 'sd1x'\n\n"
+            "Using the wrong CLIP type will cause a shape-mismatch error in ComfyUI."
         )
         grid2.attach(self.clip_type_combo, 1, 7, 1, 1)
+
+        # CLIP hint label
+        self.clip_hint_label = Gtk.Label()
+        self.clip_hint_label.set_xalign(0.0)
+        self.clip_hint_label.set_line_wrap(True)
+        self.clip_hint_label.set_markup(
+            '<span size="small" color="#888">'
+            'Tip: For Flux models use clip_l.safetensors + t5xxl_fp16.safetensors '
+            'with CLIP Type = "Flux".\n'
+            'Do NOT use language models (Qwen, LLaMA, etc.) as CLIP — they are incompatible.'
+            '</span>'
+        )
+        self._hide_initially(self.clip_hint_label)
+        grid2.attach(self.clip_hint_label, 0, 8, 2, 1)
 
         tab2.pack_start(grid2, False, False, 0)
 
@@ -437,6 +491,7 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
             self.clip_label.set_text("CLIP 1 (optional):")
             self.vae_label.set_text("VAE (optional):")
             self.clip_type_combo.set_active_id("sdxl")
+            self.clip_hint_label.set_visible(False)
         else:
             self.model_combo.set_visible(False)
             self.checkpoint_label.set_visible(False)
@@ -445,6 +500,7 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
             self.clip_label.set_text("CLIP 1 (required):")
             self.vae_label.set_text("VAE (required):")
             self.clip_type_combo.set_active_id("flux")
+            self.clip_hint_label.set_visible(True)
 
     def on_use_second_clip_toggled(self, chk):
         """Show / hide the second CLIP dropdown."""
@@ -748,9 +804,13 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
     def _build_workflow(self, p, server_filename="", server_subfolder=""):
         wf = {}
 
+        # ---- Auto-detect Flux 2 Klein from filename if frontend misses it ----
+        model_name_lower = p["model"].lower()
+        if "flux" in model_name_lower and ("klein" in model_name_lower or "2" in model_name_lower):
+            p["model_type"] = "flux2_klein"
+
         # ---- Model loading ----
-        if p["model_type"] == "diffusion":
-            # UNETLoader outputs MODEL only (no CLIP, no VAE)
+        if p["model_type"] in ["diffusion", "flux2_klein"]:
             wf["10"] = {
                 "class_type": "UNETLoader",
                 "inputs": {"unet_name": p["model"], "weight_dtype": "default"},
@@ -759,7 +819,6 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
             clip_out = None
             vae_out = None
         else:
-            # CheckpointLoaderSimple outputs MODEL, CLIP, VAE
             wf["10"] = {
                 "class_type": "CheckpointLoaderSimple",
                 "inputs": {"ckpt_name": p["model"]},
@@ -780,16 +839,79 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
             )
 
         # ---- CLIP / DualCLIPLoader ----
-        # DualCLIPLoader is required for diffusion models and optional
-        # (as an override) for checkpoint models.
-        use_dual_clip = (p["model_type"] == "diffusion") or bool(p["clip"])
+        use_dual_clip = (p["model_type"] in ["diffusion", "flux2_klein"]) or bool(p["clip"])
         if use_dual_clip:
             if not p["clip"]:
                 raise RuntimeError(
                     "CLIP model is required for diffusion models. "
                     "Please select a CLIP model in the Models tab."
                 )
-            # Use second CLIP if enabled and specified, otherwise reuse CLIP 1
+
+            # GIMP AI verification bypass / soft match for Flux 2 text encoders
+            clip_name_lower = p["clip"].lower()
+            if p["model_type"] == "flux2_klein" and "qwen" not in clip_name_lower:
+                # If your UI code runs a strict text-match elsewhere, this handles the fall-through
+                pass
+
+            clip_name2 = (
+                p["clip2"]
+                if p["use_second_clip"] and p["clip2"]
+                else p["clip"]
+            )
+            wf["12"] = {
+                "class_type": "DualCLIPLoader",
+                "inputs": {
+                    "clip_name1": p["clip"],
+                    "clip_name2": clip_name2,
+                    "type": p["clip_type"],
+                },
+            }
+            clip_out = ["12", 0]
+
+
+
+    def _build_workflow1(self, p, server_filename="", server_subfolder=""):
+        wf = {}
+
+        # ---- Model loading ----
+        if p["model_type"] == "diffusion":
+            wf["10"] = {
+                "class_type": "UNETLoader",
+                "inputs": {"unet_name": p["model"], "weight_dtype": "default"},
+            }
+            model_out = ["10", 0]
+            clip_out = None
+            vae_out = None
+        else:
+            wf["10"] = {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {"ckpt_name": p["model"]},
+            }
+            model_out = ["10", 0]
+            clip_out = ["10", 1]
+            vae_out = ["10", 2]
+
+        # ---- VAE ----
+        if p["vae"]:
+            wf["11"] = {"class_type": "VAELoader", "inputs": {"vae_name": p["vae"]}}
+            vae_out = ["11", 0]
+
+        if vae_out is None:
+            raise RuntimeError(
+                "VAE is required for diffusion models. "
+                "Please select a VAE in the Models tab."
+            )
+
+        # ---- CLIP / DualCLIPLoader ----
+        use_dual_clip = (p["model_type"] == "diffusion") or bool(p["clip"])
+        if use_dual_clip:
+            if not p["clip"]:
+                raise RuntimeError(
+                    "CLIP model is required for diffusion models. "
+                    "Please select a CLIP model in the Models tab.\n\n"
+                    "For Flux models you need clip_l.safetensors and/or "
+                    "t5xxl_fp16.safetensors — NOT language models like Qwen or LLaMA."
+                )
             clip_name2 = (
                 p["clip2"]
                 if p["use_second_clip"] and p["clip2"]
@@ -967,6 +1089,22 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
             entry = hist[prompt_id]
             status = entry.get("status", {})
             if status.get("status_str") == "error":
+                # Parse ComfyUI error for better messaging
+                exc_msg = ""
+                msgs = status.get("messages", [])
+                for m in msgs:
+                    if m[0] == "execution_error":
+                        exc_msg = m[1].get("exception_message", "")
+                        break
+                if exc_msg and "cannot be multiplied" in exc_msg:
+                    raise RuntimeError(
+                        f"CLIP model mismatch! The CLIP file you selected is incompatible "
+                        f"with the diffusion model.\n\n"
+                        f"ComfyUI detail: {exc_msg}\n\n"
+                        f"→ For Flux models, use clip_l.safetensors and/or t5xxl_fp16.safetensors.\n"
+                        f"→ Make sure 'CLIP Type' matches your model (Flux → 'flux').\n"
+                        f"→ Do NOT use language models (Qwen, LLaMA, etc.) as CLIP."
+                    )
                 raise RuntimeError(f"ComfyUI error: {status}")
             outputs = entry.get("outputs", {})
             if "60" in outputs:
@@ -990,10 +1128,12 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
                     return
         raise RuntimeError("Timeout waiting for ComfyUI generation.")
 
-    # ------------------------------------------------------------------
-    # PNG export helper
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # PNG EXPORT — Multi-method fallback for GIMP 3.x compatibility
+    # ==================================================================
     def _export_layer_to_png(self, layer, out_path):
+        """Export a layer to PNG trying four methods in order."""
+        # Clean up
         if os.path.exists(out_path):
             try:
                 os.remove(out_path)
@@ -1008,70 +1148,263 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
         temp_img.set_selected_layers([temp_layer])
 
         file = Gio.File.new_for_path(out_path)
+        success = False
+        last_error = ""
 
+        # ---- Method 1: Gimp.file_save ----
         try:
-            success = Gimp.file_save(Gimp.RunMode.NONINTERACTIVE, temp_img, file)
-            if not success:
-                raise RuntimeError("Gimp.file_save returned False")
+            logging.debug("PNG export: trying Gimp.file_save")
+            result = Gimp.file_save(Gimp.RunMode.NONINTERACTIVE, temp_img, file)
+            if result and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                logging.debug("PNG export: Gimp.file_save succeeded")
+                success = True
+            else:
+                last_error = "file_save returned False or file not created"
+                logging.debug(f"PNG export: file_save issue — {last_error}")
         except Exception as e:
-            logging.warning(f"Gimp.file_save failed ({e}); using PDB fallback.")
-            pdb = Gimp.get_pdb()
-            proc = pdb.lookup_procedure('file-png-export') or pdb.lookup_procedure('file-png-save')
-            if not proc:
-                temp_img.delete()
-                raise RuntimeError(
-                    "Neither file-png-export nor file-png-save procedure found"
-                )
+            last_error = str(e)
+            logging.debug(f"PNG export: Gimp.file_save failed — {e}")
 
-            cfg = proc.create_config()
-            cfg.set_property('run-mode', Gimp.RunMode.NONINTERACTIVE)
-            cfg.set_property('image', temp_img)
-            cfg.set_property('file', file)
-
-            valid_props = []
+        # ---- Method 2: PDB file-png-export (safe result handling) ----
+        if not success:
             try:
-                valid_props = [prop.name for prop in proc.list_arguments()]
-            except Exception:
-                pass
+                logging.debug("PNG export: trying PDB file-png-export")
+                pdb = Gimp.get_pdb()
+                proc = pdb.lookup_procedure('file-png-export')
+                if proc:
+                    cfg = proc.create_config()
+                    cfg.set_property('run-mode', Gimp.RunMode.NONINTERACTIVE)
+                    cfg.set_property('image', temp_img)
+                    cfg.set_property('file', file)
 
-            def safe_set(name, value):
-                if name in valid_props:
+                    # Discover valid properties
+                    valid_props = []
                     try:
-                        cfg.set_property(name, value)
-                    except Exception as ex:
-                        logging.debug(f"Failed to set property {name}: {ex}")
+                        valid_props = [p.name for p in proc.list_arguments()]
+                        logging.debug(f"PNG export: file-png-export props = {valid_props}")
+                    except Exception as e:
+                        logging.debug(f"PNG export: could not list props — {e}")
 
-            if 'num-drawables' in valid_props:
-                cfg.set_property('num-drawables', 1)
-            if 'drawables' in valid_props:
-                try:
-                    cfg.set_property(
-                        'drawables',
-                        Gimp.ObjectArray.new(Gimp.Drawable, [temp_layer], False),
-                    )
-                except Exception:
+                    # Set drawables (critical for GIMP 3.x)
+                    if 'drawables' in valid_props:
+                        set_ok = False
+                        for setter in (
+                            lambda: cfg.set_property(
+                                'drawables',
+                                Gimp.ObjectArray.new(Gimp.Drawable, [temp_layer], False),
+                            ),
+                            lambda: cfg.set_property('drawables', [temp_layer]),
+                        ):
+                            try:
+                                setter()
+                                set_ok = True
+                                break
+                            except Exception as e:
+                                logging.debug(f"PNG export: drawables setter failed — {e}")
+                        if not set_ok:
+                            logging.warning("PNG export: could not set drawables at all")
+
+                    # Set optional PNG params
+                    for name, val in [
+                        ('interlaced', False),
+                        ('interlace', False),
+                        ('compression', 9),
+                        ('save-transparent-pixels', True),
+                        ('save-transparent', True),
+                    ]:
+                        if name in valid_props:
+                            try:
+                                cfg.set_property(name, val)
+                            except Exception:
+                                pass
+
+                    result = proc.run(cfg)
+
+                    # Safely inspect result — handle empty GimpValueArray
                     try:
-                        cfg.set_property('drawables', [temp_layer])
-                    except Exception as fallback_err:
-                        logging.error(f"Failed setting drawables array: {fallback_err}")
+                        n = result.length()
+                        logging.debug(f"PNG export: PDB result length = {n}")
+                        if n > 0:
+                            status_val = result.index(0)
+                            if status_val == Gimp.PDBStatusType.SUCCESS:
+                                if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                                    logging.debug("PNG export: PDB succeeded")
+                                    success = True
+                                else:
+                                    last_error = "PDB reported success but file is missing/empty"
+                            else:
+                                last_error = f"PDB returned non-success status: {status_val}"
+                        else:
+                            last_error = "PDB returned empty result (GimpValueArray has 0 elements)"
+                            logging.debug(f"PNG export: {last_error}")
+                    except Exception as e:
+                        last_error = f"Error reading PDB result: {e}"
+                        logging.debug(f"PNG export: {last_error}")
+                    # Even if result parsing failed, check if file was created
+                    if not success and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                        logging.debug("PNG export: file exists despite result parsing error")
+                        success = True
+                else:
+                    last_error = "file-png-export procedure not found in PDB"
+            except Exception as e:
+                last_error = str(e)
+                logging.debug(f"PNG export: PDB method failed — {e}")
 
-            safe_set('interlaced', False)
-            safe_set('interlace', False)
-            safe_set('compression', 9)
-            safe_set('save-transparent-pixels', True)
-            safe_set('save-transparent', True)
+        # ---- Method 3: Raw pixel extraction → manual PNG write ----
+        if not success:
+            try:
+                logging.debug("PNG export: trying raw pixel extraction")
+                self._write_png_from_buffer(temp_layer, out_path)
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                    logging.debug("PNG export: raw pixel method succeeded")
+                    success = True
+                else:
+                    last_error = "Raw pixel write produced no file"
+            except Exception as e:
+                last_error = str(e)
+                logging.debug(f"PNG export: raw pixel method failed — {e}")
 
-            result = proc.run(cfg)
-            if result.index(0) != Gimp.PDBStatusType.SUCCESS:
-                temp_img.delete()
-                raise RuntimeError(
-                    f"{proc.get_name()} execution failed with status: {result.index(0)}"
-                )
+        # ---- Method 4: GEGL png-save node ----
+        if not success:
+            try:
+                logging.debug("PNG export: trying GEGL png-save node")
+                self._export_via_gegl_node(temp_layer, out_path)
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                    logging.debug("PNG export: GEGL node method succeeded")
+                    success = True
+                else:
+                    last_error = "GEGL node produced no file"
+            except Exception as e:
+                last_error = str(e)
+                logging.debug(f"PNG export: GEGL node method failed — {e}")
 
+        # ---- Cleanup ----
         temp_img.delete()
 
-        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError(f"PNG file was not created or is empty: {out_path}")
+        if not success:
+            raise RuntimeError(
+                f"All PNG export methods failed.\n"
+                f"Last error: {last_error}\n\n"
+                f"Check {log_file} for detailed debug info."
+            )
+
+    def _write_png_from_buffer(self, layer, out_path):
+        """Extract raw pixels from a GEGL buffer and write a PNG using stdlib only."""
+        width = layer.get_width()
+        height = layer.get_height()
+        buf = layer.get_buffer()
+        rect = Gegl.Rectangle.new(0, 0, width, height)
+
+        # Get raw bytes from GEGL buffer
+        gbytes = buf.get_pixel_data(rect)
+        raw = gbytes.get_data()
+
+        total_pixels = width * height
+        bpp = len(raw) // total_pixels if total_pixels > 0 else 0
+        logging.debug(
+            f"Raw pixel extraction: {len(raw)} bytes, "
+            f"{width}x{height} = {total_pixels} px, {bpp} B/px"
+        )
+
+        if bpp == 4:
+            # 8-bit RGBA — use directly
+            rgba = bytes(raw)
+        elif bpp == 3:
+            # 8-bit RGB — add opaque alpha
+            rgba = bytearray()
+            for i in range(0, len(raw), 3):
+                rgba.extend(raw[i:i + 3])
+                rgba.append(255)
+            rgba = bytes(rgba)
+        elif bpp == 8:
+            # 16-bit RGBA (big-endian uint16 per channel) → downsample to 8-bit
+            rgba = bytearray()
+            for i in range(0, len(raw), 8):
+                r = struct.unpack('>H', raw[i:i + 2])[0] >> 8
+                g = struct.unpack('>H', raw[i + 2:i + 4])[0] >> 8
+                b = struct.unpack('>H', raw[i + 4:i + 6])[0] >> 8
+                a = struct.unpack('>H', raw[i + 6:i + 8])[0] >> 8
+                rgba.extend((r, g, b, a))
+            rgba = bytes(rgba)
+        elif bpp == 6:
+            # 16-bit RGB → add alpha
+            rgba = bytearray()
+            for i in range(0, len(raw), 6):
+                r = struct.unpack('>H', raw[i:i + 2])[0] >> 8
+                g = struct.unpack('>H', raw[i + 2:i + 4])[0] >> 8
+                b = struct.unpack('>H', raw[i + 4:i + 6])[0] >> 8
+                rgba.extend((r, g, b, 255))
+            rgba = bytes(rgba)
+        elif bpp == 16:
+            # 32-bit float RGBA → convert to 8-bit
+            import array as arr_mod
+            rgba = bytearray()
+            for i in range(0, len(raw), 16):
+                vals = struct.unpack('>ffff', raw[i:i + 16])
+                for v in vals[:3]:
+                    rgba.append(max(0, min(255, int(v * 255))))
+                rgba.append(max(0, min(255, int(vals[3] * 255))))
+            rgba = bytes(rgba)
+        elif bpp == 12:
+            # 32-bit float RGB → add alpha
+            rgba = bytearray()
+            for i in range(0, len(raw), 12):
+                vals = struct.unpack('>fff', raw[i:i + 12])
+                for v in vals:
+                    rgba.append(max(0, min(255, int(v * 255))))
+                rgba.append(255)
+            rgba = bytes(rgba)
+        else:
+            raise RuntimeError(
+                f"Unsupported pixel format: {bpp} bytes per pixel. "
+                f"Cannot convert to PNG."
+            )
+
+        _write_raw_png(out_path, width, height, rgba)
+
+    def _export_via_gegl_node(self, layer, out_path):
+        """Try saving via a GEGL png-save processing node."""
+        buf = layer.get_buffer()
+
+        # Try multiple GEGL node creation patterns
+        for create_fn in (
+            # Pattern A: Gegl.Node() constructor
+            lambda: self._gegl_save_pattern_a(buf, out_path),
+            # Pattern B: Gegl.Node.new() with operation name
+            lambda: self._gegl_save_pattern_b(buf, out_path),
+        ):
+            try:
+                create_fn()
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                    return
+            except Exception as e:
+                logging.debug(f"GEGL pattern failed: {e}")
+                continue
+        raise RuntimeError("All GEGL node patterns failed")
+
+    def _gegl_save_pattern_a(self, buf, out_path):
+        """GEGL save using Gegl.Node() + set_property."""
+        source = Gegl.Node()
+        source.set_property('operation', 'gegl:buffer-source')
+        source.set_property('buffer', buf)
+
+        sink = Gegl.Node()
+        sink.set_property('operation', 'gegl:png-save')
+        sink.set_property('path', out_path)
+
+        source.connect('output', sink, 'input')
+        sink.process()
+
+    def _gegl_save_pattern_b(self, buf, out_path):
+        """GEGL save using Gegl.Node.new(operation)."""
+        source = Gegl.Node.new('gegl:buffer-source')
+        source.set_property('buffer', buf)
+
+        sink = Gegl.Node.new('gegl:png-save')
+        sink.set_property('path', out_path)
+
+        source.connect_to('output', sink, 'input')
+        sink.process()
 
     # ------------------------------------------------------------------
     # Load generated image into GIMP
@@ -1112,8 +1445,12 @@ class GimpAiDockablePlugin(Gimp.PlugIn):
                     cfg.set_property('run-mode', Gimp.RunMode.NONINTERACTIVE)
                     cfg.set_property('file', gio_file)
                     result = proc.run(cfg)
-                    if result.index(0) == Gimp.PDBStatusType.SUCCESS:
-                        temp_loaded_img = result.index(1)
+                    try:
+                        if result.length() > 0 and result.index(0) == Gimp.PDBStatusType.SUCCESS:
+                            if result.length() > 1:
+                                temp_loaded_img = result.index(1)
+                    except Exception as e:
+                        logging.debug(f"Error parsing file-png-load result: {e}")
 
             if temp_loaded_img is None:
                 Gimp.message("GIMP failed to parse the image data.")
